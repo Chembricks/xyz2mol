@@ -78,6 +78,14 @@ atomic_valence_electrons[32] = 4
 atomic_valence_electrons[35] = 7
 atomic_valence_electrons[53] = 7
 
+# In get_AC, a pair of heavy atoms that already shares a bonded neighbour is bonded only below
+# this factor x the sum of the covalent radii, not below covalent_factor (1.3): see
+# drop_ring_closing_contacts. 1.25 is cautious and was measured, not derived. A lower value
+# would also separate the bridgeheads of a bicyclo[1.1.1]pentane (about 1.87 A apart, 1.23 x),
+# but the same relative distance occurs as a real ring bond in strained cages and in rings of
+# phosphorus and sulfur, and no distance tells the two apart.
+__RING_CLOSING_FACTOR__ = 1.25
+
 
 def str_atom(atom):
     """
@@ -597,7 +605,76 @@ def xyz2AC_vdW(atoms, xyz):
     return AC, mol
 
 
-def get_AC(mol, covalent_factor=1.3):
+def drop_ring_closing_contacts(AC, atoms, dMat, ring_closing_factor=__RING_CLOSING_FACTOR__):
+    """
+
+    Remove from an adjacent matrix the contacts that reach across a small ring.
+
+    The distance criterion of get_AC is wide enough to read a stretched bond,
+    and so it is also wide enough to reach across a small ring. In a thietane
+    1,1-dioxide the sulfur and the carbon opposite it are 2.29-2.35 A apart, the
+    S-C limit is 1.3 * (1.05 + 0.76) = 2.353 A, and sulfur comes out with three
+    carbons and that carbon with five neighbours.
+
+    Such a contact always closes a three-membered ring with two real bonds. In a
+    real three-membered ring every side is an ordinary bond, near 1.0 x the sum
+    of the covalent radii. So a pair of heavy atoms that is marked bonded AND
+    shares a bonded neighbour is kept only if it is closer than
+    ring_closing_factor x the sum of the two radii.
+
+    The longest such pair, relative to its radii, is removed first and the
+    matrix is looked at again. Of a triangle with two long sides only the longer
+    goes: without it the other closes no ring, and the ordinary criterion applies.
+
+    Pairs involving hydrogen are left alone.
+
+    args:
+        AC - adjacent matrix
+        atoms - int atom types
+        dMat - distance matrix, same atom order as AC
+
+    optional
+        ring_closing_factor - limit for a bonded pair with a shared bonded
+            neighbour, in units of the sum of covalent radii. None switches the
+            rule off.
+
+    returns:
+        AC - a new adjacent matrix; the input is not modified
+
+    """
+
+    AC = np.array(AC, dtype=int)
+    if ring_closing_factor is None:
+        return AC
+
+    pt = Chem.GetPeriodicTable()
+    atoms = np.asarray(atoms, dtype=int)
+    radii = np.array([pt.GetRcovalent(int(atom)) for atom in atoms])
+    relative_dMat = np.asarray(dMat, dtype=float) / (radii[:, None] + radii[None, :])
+
+    heavy = atoms > 1
+    eligible = heavy[:, None] & heavy[None, :]
+    np.fill_diagonal(eligible, False)
+    too_long = eligible & (relative_dMat > ring_closing_factor)
+
+    while True:
+        bonded = AC != 0
+        # Nearly every molecule leaves here: no bonded pair is beyond the tighter factor.
+        suspects = bonded & too_long
+        if not suspects.any():
+            break
+        shares_neighbour = (bonded.astype(int) @ bonded.astype(int)) > 0
+        suspects &= shares_neighbour
+        if not suspects.any():
+            break
+        i, j = np.unravel_index(np.argmax(np.where(suspects, relative_dMat, 0.0)), suspects.shape)
+        AC[i, j] = 0
+        AC[j, i] = 0
+
+    return AC
+
+
+def get_AC(mol, covalent_factor=1.3, ring_closing_factor=__RING_CLOSING_FACTOR__):
     """
 
     Generate adjacent matrix from atoms and coordinates.
@@ -612,6 +689,9 @@ def get_AC(mol, covalent_factor=1.3):
 
     optional
         covalent_factor - increase covalent bond length threshold with facto
+        ring_closing_factor - tighter threshold for a pair of heavy atoms that
+            already shares a bonded neighbour, see drop_ring_closing_contacts.
+            None switches it off.
 
     returns:
         AC - adjacent matrix
@@ -634,6 +714,9 @@ def get_AC(mol, covalent_factor=1.3):
             if dMat[i, j] <= Rcov_i + Rcov_j:
                 AC[i, j] = 1
                 AC[j, i] = 1
+
+    atoms = [a.GetAtomicNum() for a in mol.GetAtoms()]
+    AC = drop_ring_closing_contacts(AC, atoms, dMat, ring_closing_factor)
 
     return AC
 
